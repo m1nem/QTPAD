@@ -1,6 +1,41 @@
-build/
+
+# Git
+.git/
+
+# CMake build output
+/build/
+/cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+Makefile
+
+# Qt generated files
+*_autogen/
+moc_*.cpp
+ui_*.h
+qrc_*.cpp
+
+# Compiled binaries and objects
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dll
+*.exe
+*.bin
+
+# IDE
+.idea/
+.vscode/
 *.user
-*.autosave
 *.swp
 *.swo
+
+# Temporary files
+*.log
+*~
 .DS_Store
+Thumbs.db

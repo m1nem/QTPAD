@@ -1,309 +1,225 @@
 #include "mainwindow.h"
 
-#include <QGroupBox>
+#include "widgets/xboxcontrollerwidget.h"
+
+#include <QCheckBox>
+#include <QCloseEvent>
+#include <QEvent>
+#include <QFrame>
 #include <QHBoxLayout>
-#include <QGridLayout>
 #include <QLabel>
-#include <QMouseEvent>
-#include <QPainter>
 #include <QPushButton>
 #include <QVBoxLayout>
 
 #include <linux/input-event-codes.h>
 
-#include <cmath>
-#include <functional>
-
-namespace
-{
-constexpr int kStickMin = -32768;
-constexpr int kStickMax = 32767;
-
-QVector<int> lbYCombo()
-{
-    return {BTN_TL, BTN_WEST};
-}
-
-QVector<int> lbRbCombo()
-{
-    return {BTN_TL, BTN_TR};
-}
-
-class JoystickPad final : public QWidget
-{
-public:
-    explicit JoystickPad(QWidget *parent = nullptr)
-        : QWidget(parent)
-    {
-        setMinimumSize(220, 220);
-        setMouseTracking(true);
-    }
-
-    void setOnValueChanged(const std::function<void(int, int)> &callback)
-    {
-        callback_ = callback;
-    }
-
-protected:
-    void paintEvent(QPaintEvent *) override
-    {
-        QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing, true);
-
-        const QPointF center = rect().center();
-        const qreal radius = static_cast<qreal>(qMin(width(), height())) * 0.42;
-        const QPointF knobCenter = center + QPointF(normalizedX_ * radius, normalizedY_ * radius);
-
-        painter.setPen(QPen(QColor("#334155"), 2));
-        painter.setBrush(QColor("#0b1222"));
-        painter.drawEllipse(center, radius, radius);
-
-        painter.setPen(QPen(QColor("#1f2a44"), 1));
-        painter.drawLine(QPointF(center.x() - radius, center.y()), QPointF(center.x() + radius, center.y()));
-        painter.drawLine(QPointF(center.x(), center.y() - radius), QPointF(center.x(), center.y() + radius));
-
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(QColor("#38bdf8"));
-        painter.drawEllipse(knobCenter, radius * 0.22, radius * 0.22);
-    }
-
-    void mousePressEvent(QMouseEvent *event) override
-    {
-        dragging_ = true;
-        updateFromPos(event->pos());
-    }
-
-    void mouseMoveEvent(QMouseEvent *event) override
-    {
-        if (!dragging_) {
-            return;
-        }
-        updateFromPos(event->pos());
-    }
-
-    void mouseReleaseEvent(QMouseEvent *) override
-    {
-        dragging_ = false;
-        normalizedX_ = 0.0;
-        normalizedY_ = 0.0;
-        emitValueChanged();
-        update();
-    }
-
-private:
-    void updateFromPos(const QPoint &pos)
-    {
-        const QPointF center = rect().center();
-        const qreal radius = static_cast<qreal>(qMin(width(), height())) * 0.42;
-        if (radius <= 1.0) {
-            return;
-        }
-
-        qreal nx = (static_cast<qreal>(pos.x()) - center.x()) / radius;
-        qreal ny = (static_cast<qreal>(pos.y()) - center.y()) / radius;
-        const qreal length = std::sqrt(nx * nx + ny * ny);
-        if (length > 1.0) {
-            nx /= length;
-            ny /= length;
-        }
-
-        normalizedX_ = nx;
-        normalizedY_ = ny;
-        emitValueChanged();
-        update();
-    }
-
-    void emitValueChanged()
-    {
-        if (!callback_) {
-            return;
-        }
-
-        const int x = static_cast<int>(normalizedX_ * static_cast<qreal>(kStickMax));
-        const int y = static_cast<int>(normalizedY_ * static_cast<qreal>(kStickMax));
-        callback_(x, y);
-    }
-
-    std::function<void(int, int)> callback_;
-    bool dragging_ = false;
-    qreal normalizedX_ = 0.0;
-    qreal normalizedY_ = 0.0;
-};
-} // namespace
-
 MainWindow::MainWindow(QWidget *parent)
     : QWidget(parent)
+    , state_(controller_, this)
 {
-    setWindowTitle(QStringLiteral("QtPad Virtual Xbox 360 Controller"));
-    setMinimumSize(760, 520);
+    setWindowTitle(QStringLiteral("QtPad — Virtual Xbox 360 Controller"));
+    setMinimumSize(780, 560);
+    resize(880, 620);
 
-    auto *layout = new QVBoxLayout(this);
-    layout->setContentsMargins(24, 24, 24, 24);
-    layout->setSpacing(14);
+    applyWindowFocusMode(state_.noFocusOverlay());
 
-    auto *title = new QLabel(QStringLiteral("QtPad Stick Panel"));
-    title->setStyleSheet(QStringLiteral("font-size: 28px; font-weight: 800;"));
+    auto *rootLayout = new QVBoxLayout(this);
+    rootLayout->setContentsMargins(16, 12, 16, 12);
+    rootLayout->setSpacing(10);
 
-    auto *subtitle = new QLabel(QStringLiteral("简化模式：左右摇杆连续模拟 + 组合键 LB+Y / LB+RB。X=水平轴，Y=垂直轴。"));
-    subtitle->setWordWrap(true);
+    // Compact top control bar
+    auto *topBar = new QFrame(this);
+    topBar->setObjectName(QStringLiteral("topBar"));
+    auto *topBarLayout = new QHBoxLayout(topBar);
+    topBarLayout->setContentsMargins(12, 8, 12, 8);
+    topBarLayout->setSpacing(14);
 
-    statusLabel_ = new QLabel(this);
-    statusLabel_->setWordWrap(true);
+    holdLbModeCheck_ = new QCheckBox(QStringLiteral("Hold LB While Dragging"), topBar);
+    holdLbModeCheck_->setChecked(state_.rightStickMode() == ControllerState::RightStickMode::HoldLbWhileDragging);
+    holdLbModeCheck_->setToolTip(QStringLiteral(
+        "Aktywny (domyślnie): przeciąganie prawego analoga automatycznie wciska i trzyma LB.\n"
+        "Wyłączony (Normal Mode): prawy analog działa niezależnie bez wciskania LB."));
+
+    noFocusOverlayCheck_ = new QCheckBox(QStringLiteral("No-Focus Overlay"), topBar);
+    noFocusOverlayCheck_->setChecked(state_.noFocusOverlay());
+    noFocusOverlayCheck_->setToolTip(QStringLiteral(
+        "Aktywny (domyślnie): okno pozostaje na wierzchu i nie odbiera fokusu grze (np. victory.exe) podczas klikania.\n"
+        "Uwaga: gra powinna działać w trybie okna lub Borderless Windowed."));
+
+    auto *modeBadge = new QLabel(topBar);
+    modeBadge->setObjectName(QStringLiteral("modeBadge"));
+    const auto updateModeBadge = [modeBadge](ControllerState::RightStickMode mode) {
+        if (mode == ControllerState::RightStickMode::HoldLbWhileDragging) {
+            modeBadge->setText(QStringLiteral("RS: Hold LB"));
+            modeBadge->setStyleSheet(QStringLiteral("color: #c084fc; font-weight: 700;"));
+        } else {
+            modeBadge->setText(QStringLiteral("RS: Normal"));
+            modeBadge->setStyleSheet(QStringLiteral("color: #38bdf8; font-weight: 700;"));
+        }
+    };
+    updateModeBadge(state_.rightStickMode());
+
+    resetButton_ = new QPushButton(QStringLiteral("Reset"), topBar);
+    resetButton_->setCursor(Qt::PointingHandCursor);
+    resetButton_->setToolTip(QStringLiteral("Natychmiast zwalnia wszystkie przyciski, spusty i zeruje analogi."));
+
+    topBarLayout->addWidget(holdLbModeCheck_);
+    topBarLayout->addWidget(noFocusOverlayCheck_);
+    topBarLayout->addStretch(1);
+    topBarLayout->addWidget(modeBadge);
+    topBarLayout->addWidget(resetButton_);
+
+    // Main interactive Xbox 360 controller canvas
+    controllerWidget_ = new XboxControllerWidget(state_, this);
+
+    // Compact bottom status & live axis readout bar
+    auto *bottomBar = new QFrame(this);
+    bottomBar->setObjectName(QStringLiteral("bottomBar"));
+    auto *bottomLayout = new QHBoxLayout(bottomBar);
+    bottomLayout->setContentsMargins(12, 6, 12, 6);
+    bottomLayout->setSpacing(12);
+
+    statusLabel_ = new QLabel(bottomBar);
     statusLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
-    QVector<QWidget *> controls;
+    telemetryLabel_ = new QLabel(bottomBar);
+    telemetryLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    telemetryLabel_->setObjectName(QStringLiteral("telemetryLabel"));
 
-    auto *sticksRow = new QHBoxLayout();
-    sticksRow->setSpacing(12);
+    bottomLayout->addWidget(statusLabel_, 1);
+    bottomLayout->addWidget(telemetryLabel_);
 
-    auto *leftStickBox = new QGroupBox(QStringLiteral("Left Stick"));
-    auto *leftStickLayout = new QGridLayout(leftStickBox);
-    auto *leftPad = new JoystickPad();
-    leftStickLayout->addWidget(leftPad, 0, 0);
-    leftValueLabel_ = new QLabel(QStringLiteral("X: 0  Y: 0"));
-    leftValueLabel_->setAlignment(Qt::AlignCenter);
-    leftStickLayout->addWidget(leftValueLabel_, 1, 0);
+    rootLayout->addWidget(topBar);
+    rootLayout->addWidget(controllerWidget_, 1);
+    rootLayout->addWidget(bottomBar);
 
-    auto *rightStickBox = new QGroupBox(QStringLiteral("Right Stick"));
-    auto *rightStickLayout = new QGridLayout(rightStickBox);
-    auto *rightPad = new JoystickPad();
-    rightStickLayout->addWidget(rightPad, 0, 0);
-    rightValueLabel_ = new QLabel(QStringLiteral("X: 0  Y: 0"));
-    rightValueLabel_->setAlignment(Qt::AlignCenter);
-    rightStickLayout->addWidget(rightValueLabel_, 1, 0);
-
-    sticksRow->addWidget(leftStickBox, 1);
-    sticksRow->addWidget(rightStickBox, 1);
-
-    auto *comboBox = new QGroupBox(QStringLiteral("Combos"));
-    auto *comboLayout = new QHBoxLayout(comboBox);
-    lbYButton_ = new QPushButton(QStringLiteral("LB + Y"));
-    lbRbButton_ = new QPushButton(QStringLiteral("LB + RB"));
-    lbYButton_->setMinimumHeight(56);
-    lbRbButton_->setMinimumHeight(56);
-    lbYButton_->setShortcut(QKeySequence(QStringLiteral("Ctrl+1")));
-    lbRbButton_->setShortcut(QKeySequence(QStringLiteral("Ctrl+2")));
-    comboLayout->addWidget(lbYButton_);
-    comboLayout->addWidget(lbRbButton_);
-
-    controls.push_back(leftPad);
-    controls.push_back(rightPad);
-    controls.push_back(lbYButton_);
-    controls.push_back(lbRbButton_);
-
-    layout->addWidget(title);
-    layout->addWidget(subtitle);
-    layout->addWidget(statusLabel_);
-    layout->addLayout(sticksRow);
-    layout->addWidget(comboBox);
-    layout->addStretch(1);
-
-    const QString baseStyle = QStringLiteral(R"(
+    setStyleSheet(QStringLiteral(R"(
         QWidget {
-            background: #0f172a;
+            background: #090e1a;
             color: #e2e8f0;
             font-family: "Noto Sans", "DejaVu Sans", sans-serif;
-            font-size: 14px;
+            font-size: 13px;
         }
-        QLabel#title {
-            color: #f8fafc;
+        QFrame#topBar, QFrame#bottomBar {
+            background: #111827;
+            border: 1px solid #1f2937;
+            border-radius: 10px;
         }
-        QGroupBox {
-            border: 1px solid #334155;
-            border-radius: 12px;
-            margin-top: 18px;
-            padding-top: 12px;
-            background: rgba(15, 23, 42, 0.55);
+        QCheckBox {
+            spacing: 8px;
+            font-weight: 600;
+            color: #f1f5f9;
         }
-        QGroupBox::title {
-            subcontrol-origin: margin;
-            left: 12px;
-            padding: 0 6px;
-            color: #cbd5e1;
-            font-weight: 700;
+        QCheckBox::indicator {
+            width: 18px;
+            height: 18px;
+            border-radius: 5px;
+            border: 1px solid #475569;
+            background: #0f172a;
+        }
+        QCheckBox::indicator:checked {
+            background: #a855f7;
+            border-color: #c084fc;
         }
         QPushButton {
             background: #1e293b;
             border: 1px solid #334155;
-            border-radius: 10px;
-            padding: 12px 14px;
-            font-size: 15px;
+            border-radius: 7px;
+            padding: 5px 14px;
             font-weight: 600;
+            color: #f8fafc;
         }
         QPushButton:hover {
             background: #273449;
+            border-color: #475569;
         }
         QPushButton:pressed {
             background: #0f172a;
         }
-        QPushButton:disabled {
-            color: #64748b;
-            background: #111827;
+        QLabel#telemetryLabel {
+            font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+            font-size: 12px;
+            color: #94a3b8;
         }
-    )");
-    setStyleSheet(baseStyle);
-    title->setObjectName(QStringLiteral("title"));
+    )"));
 
-    leftPad->setOnValueChanged([this](int x, int y) {
-        setLeftStick(x, y);
-    });
-    rightPad->setOnValueChanged([this](int x, int y) {
-        setRightStick(x, y);
+    connect(holdLbModeCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+        state_.setRightStickMode(
+            checked ? ControllerState::RightStickMode::HoldLbWhileDragging
+                    : ControllerState::RightStickMode::Normal);
     });
 
-    connect(lbYButton_, &QPushButton::clicked, this, [this]() {
-        triggerCombo(QStringLiteral("LB + Y"), lbYCombo());
-    });
-    connect(lbRbButton_, &QPushButton::clicked, this, [this]() {
-        triggerCombo(QStringLiteral("LB + RB"), lbRbCombo());
+    connect(noFocusOverlayCheck_, &QCheckBox::toggled, &state_, &ControllerState::setNoFocusOverlay);
+
+    connect(&state_, &ControllerState::rightStickModeChanged, this, updateModeBadge);
+    connect(&state_, &ControllerState::noFocusOverlayChanged, this, &MainWindow::applyWindowFocusMode);
+
+    connect(resetButton_, &QPushButton::clicked, &state_, &ControllerState::releaseAll);
+
+    connect(&state_, &ControllerState::leftStickChanged, this, &MainWindow::updateTelemetryLabels);
+    connect(&state_, &ControllerState::rightStickChanged, this, &MainWindow::updateTelemetryLabels);
+    connect(&state_, &ControllerState::buttonStateChanged, this, &MainWindow::updateTelemetryLabels);
+    connect(&state_, &ControllerState::triggerValueChanged, this, &MainWindow::updateTelemetryLabels);
+
+    connect(&state_, &ControllerState::backendError, this, [this](const QString &msg) {
+        statusLabel_->setText(QStringLiteral("Błąd zapisu uinput: %1").arg(msg));
+        statusLabel_->setStyleSheet(QStringLiteral("color: #f87171;"));
     });
 
     if (controller_.isReady()) {
-        statusLabel_->setText(QStringLiteral("虚拟手柄已创建，摇杆轴映射已修正：X=水平，Y=垂直。"));
+        statusLabel_->setText(QStringLiteral("uinput gotowy: QtPad Xbox Virtual Controller (045e:028e)"));
+        statusLabel_->setStyleSheet(QStringLiteral("color: #34d399; font-weight: 600;"));
     } else {
-        statusLabel_->setText(QStringLiteral("虚拟手柄创建失败：%1").arg(controller_.errorString()));
-        for (QWidget *control : controls) {
-            control->setEnabled(false);
+        statusLabel_->setText(QStringLiteral("Brak dostępu do /dev/uinput (%1) — sprawdź uprawnienia grupy input.").arg(controller_.errorString()));
+        statusLabel_->setStyleSheet(QStringLiteral("color: #f87171; font-weight: 600;"));
+        controllerWidget_->setControlsEnabled(false);
+    }
+
+    updateTelemetryLabels();
+}
+
+void MainWindow::changeEvent(QEvent *event)
+{
+    if (event->type() == QEvent::WindowDeactivate && !state_.noFocusOverlay()) {
+        state_.releaseAll();
+    }
+    QWidget::changeEvent(event);
+}
+
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+    state_.releaseAll();
+    QWidget::closeEvent(event);
+}
+
+void MainWindow::applyWindowFocusMode(bool noFocusOverlay)
+{
+    setAttribute(Qt::WA_ShowWithoutActivating, noFocusOverlay);
+    setAttribute(Qt::WA_X11DoNotAcceptFocus, noFocusOverlay);
+
+    const Qt::WindowFlags targetFlags = noFocusOverlay
+        ? (Qt::Window | Qt::WindowStaysOnTopHint | Qt::WindowDoesNotAcceptFocus)
+        : Qt::Window;
+
+    if (windowFlags() != targetFlags) {
+        const bool wasVisible = isVisible();
+        setWindowFlags(targetFlags);
+        if (wasVisible) {
+            show();
+            raise();
         }
     }
 }
 
-void MainWindow::triggerCombo(const QString &label, const QVector<int> &buttons)
+void MainWindow::updateTelemetryLabels()
 {
-    if (!controller_.isReady()) {
-        statusLabel_->setText(QStringLiteral("%1 触发失败：控制器未就绪。").arg(label));
-        return;
-    }
-
-    if (controller_.tapCombo(buttons)) {
-        statusLabel_->setText(QStringLiteral("已发送组合：%1").arg(label));
-    } else {
-        statusLabel_->setText(QStringLiteral("发送组合失败：%1（%2）").arg(label, controller_.errorString()));
-    }
-}
-
-void MainWindow::setLeftStick(int x, int y)
-{
-    leftValueLabel_->setText(QStringLiteral("X: %1  Y: %2").arg(x).arg(y));
-
-    if (!controller_.isReady()) {
-        return;
-    }
-
-    if (!controller_.setLeftStick(x, y)) {
-        statusLabel_->setText(QStringLiteral("左摇杆写入失败：%1").arg(controller_.errorString()));
-    }
-}
-
-void MainWindow::setRightStick(int x, int y)
-{
-    rightValueLabel_->setText(QStringLiteral("X: %1  Y: %2").arg(x).arg(y));
-
-    if (!controller_.isReady()) {
-        return;
-    }
-
-    if (!controller_.setRightStick(x, y)) {
-        statusLabel_->setText(QStringLiteral("右摇杆写入失败：%1").arg(controller_.errorString()));
-    }
+    const QString lbFlag = state_.isButtonActive(BTN_TL) ? QStringLiteral("ON") : QStringLiteral("OFF");
+    telemetryLabel_->setText(QStringLiteral("LS:(%1,%2)  RS:(%3,%4)  LB:%5  LT:%6  RT:%7")
+                                 .arg(state_.leftStickX())
+                                 .arg(state_.leftStickY())
+                                 .arg(state_.rightStickX())
+                                 .arg(state_.rightStickY())
+                                 .arg(lbFlag)
+                                 .arg(state_.triggerValue(ABS_Z))
+                                 .arg(state_.triggerValue(ABS_RZ)));
 }

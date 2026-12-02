@@ -8,6 +8,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
@@ -15,6 +16,31 @@
 namespace
 {
 constexpr const char kDeviceName[] = "QtPad Xbox Virtual Controller";
+
+constexpr std::array<int, 11> kSupportedButtons = {
+    BTN_SOUTH,
+    BTN_EAST,
+    BTN_WEST,
+    BTN_NORTH,
+    BTN_TL,
+    BTN_TR,
+    BTN_SELECT,
+    BTN_START,
+    BTN_THUMBL,
+    BTN_THUMBR,
+    BTN_MODE,
+};
+
+constexpr std::array<int, 8> kSupportedAxes = {
+    ABS_X,
+    ABS_Y,
+    ABS_RX,
+    ABS_RY,
+    ABS_Z,
+    ABS_RZ,
+    ABS_HAT0X,
+    ABS_HAT0Y,
+};
 
 void setError(QString *target, const char *context)
 {
@@ -34,8 +60,10 @@ VirtualXboxController::VirtualXboxController(QObject *parent)
 VirtualXboxController::~VirtualXboxController()
 {
     if (fd_ >= 0) {
+        resetAll();
         ioctl(fd_, UI_DEV_DESTROY);
         close(fd_);
+        fd_ = -1;
     }
 }
 
@@ -73,21 +101,7 @@ bool VirtualXboxController::initialize()
         return false;
     }
 
-    const std::array<int, 11> keyCodes = {
-        BTN_SOUTH,
-        BTN_EAST,
-        BTN_WEST,
-        BTN_NORTH,
-        BTN_TL,
-        BTN_TR,
-        BTN_SELECT,
-        BTN_START,
-        BTN_THUMBL,
-        BTN_THUMBR,
-        BTN_MODE,
-    };
-
-    for (int code : keyCodes) {
+    for (int code : kSupportedButtons) {
         if (!setBit(UI_SET_KEYBIT, code, &errorString_)) {
             close(fd_);
             fd_ = -1;
@@ -95,8 +109,7 @@ bool VirtualXboxController::initialize()
         }
     }
 
-    const std::array<int, 8> absCodes = {ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ, ABS_HAT0X, ABS_HAT0Y};
-    for (int code : absCodes) {
+    for (int code : kSupportedAxes) {
         if (!setBit(UI_SET_ABSBIT, code, &errorString_)) {
             close(fd_);
             fd_ = -1;
@@ -146,6 +159,35 @@ bool VirtualXboxController::initialize()
     return true;
 }
 
+bool VirtualXboxController::setButton(int buttonCode, bool pressed)
+{
+    if (!sendEvent(EV_KEY, static_cast<unsigned short>(buttonCode), pressed ? 1 : 0)) {
+        return false;
+    }
+    return sync();
+}
+
+bool VirtualXboxController::setTrigger(int axisCode, int value)
+{
+    const int clamped = std::clamp(value, 0, 255);
+    return setAxisValue(axisCode, clamped);
+}
+
+void VirtualXboxController::resetAll()
+{
+    if (fd_ < 0) {
+        return;
+    }
+
+    for (int code : kSupportedButtons) {
+        sendEvent(EV_KEY, static_cast<unsigned short>(code), 0);
+    }
+    for (int axis : kSupportedAxes) {
+        sendEvent(EV_ABS, static_cast<unsigned short>(axis), 0);
+    }
+    sync();
+}
+
 bool VirtualXboxController::setAxisValue(int axisCode, int value)
 {
     if (!sendEvent(EV_ABS, static_cast<unsigned short>(axisCode), value)) {
@@ -187,7 +229,9 @@ bool VirtualXboxController::sync()
 
 bool VirtualXboxController::setLeftStick(int x, int y)
 {
-    if (!sendEvent(EV_ABS, ABS_X, x) || !sendEvent(EV_ABS, ABS_Y, y)) {
+    const int clampedX = std::clamp(x, -32768, 32767);
+    const int clampedY = std::clamp(y, -32768, 32767);
+    if (!sendEvent(EV_ABS, ABS_X, clampedX) || !sendEvent(EV_ABS, ABS_Y, clampedY)) {
         return false;
     }
     return sync();
@@ -195,7 +239,9 @@ bool VirtualXboxController::setLeftStick(int x, int y)
 
 bool VirtualXboxController::setRightStick(int x, int y)
 {
-    if (!sendEvent(EV_ABS, ABS_RX, x) || !sendEvent(EV_ABS, ABS_RY, y)) {
+    const int clampedX = std::clamp(x, -32768, 32767);
+    const int clampedY = std::clamp(y, -32768, 32767);
+    if (!sendEvent(EV_ABS, ABS_RX, clampedX) || !sendEvent(EV_ABS, ABS_RY, clampedY)) {
         return false;
     }
     return sync();
@@ -203,7 +249,9 @@ bool VirtualXboxController::setRightStick(int x, int y)
 
 bool VirtualXboxController::setDPad(int x, int y)
 {
-    if (!sendEvent(EV_ABS, ABS_HAT0X, x) || !sendEvent(EV_ABS, ABS_HAT0Y, y)) {
+    const int clampedX = std::clamp(x, -1, 1);
+    const int clampedY = std::clamp(y, -1, 1);
+    if (!sendEvent(EV_ABS, ABS_HAT0X, clampedX) || !sendEvent(EV_ABS, ABS_HAT0Y, clampedY)) {
         return false;
     }
     return sync();
@@ -211,12 +259,12 @@ bool VirtualXboxController::setDPad(int x, int y)
 
 bool VirtualXboxController::tapTrigger(int axisCode, int value, int holdMs)
 {
-    if (!setAxisValue(axisCode, value)) {
+    if (!setTrigger(axisCode, value)) {
         return false;
     }
 
     QTimer::singleShot(holdMs, this, [this, axisCode]() {
-        setAxisValue(axisCode, 0);
+        setTrigger(axisCode, 0);
     });
 
     return true;
